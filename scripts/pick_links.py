@@ -43,7 +43,8 @@ def main():
 
     done = read_archive_ids(args.archive)
     retry = read_retry_counts(args.retry)
-    picked = []
+    fresh = []        # 从没失败过的链接（优先挑）
+    retrying = []     # 失败过 1 次的链接（等新的挑完了再回头试）
     seen = set()
     pending = 0
     quarantined = 0
@@ -63,9 +64,12 @@ def main():
                     quarantined += 1
                     continue
             pending += 1
-            picked.append(line)
+            if sid and retry.get(sid, 0) > 0:
+                retrying.append(line)
+            else:
+                fresh.append(line)
 
-    picked = picked[: max(0, args.count)]
+    picked = (fresh + retrying)[: max(0, args.count)]
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(picked) + ("\n" if picked else ""))
 
