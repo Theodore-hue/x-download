@@ -1,0 +1,6 @@
+# 本地敏感 / 临时文件，不要提交
+cookies.txt
+secret_X_COOKIES_B64.txt
+downloads/
+run_links.txt
+__pycache__/

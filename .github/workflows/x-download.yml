@@ -1,0 +1,94 @@
+name: X 视频批量下载
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "本次最多下载几条（默认 15）"
+        required: false
+        default: "15"
+      max_gb:
+        description: "本次下载体积上限 GB，到量就停（默认 1）"
+        required: false
+        default: "1"
+
+# 同一时间只跑一个，避免两次运行同时改 archive.txt
+concurrency:
+  group: x-download
+  cancel-in-progress: false
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    permissions:
+      contents: write
+    steps:
+      - name: 拉取仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装 yt-dlp 和 ffmpeg
+        run: |
+          python -m pip install --upgrade pip
+          pip install -U "yt-dlp[default]"
+          yt-dlp --version
+          command -v ffmpeg >/dev/null || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -version | head -n 1
+
+      - name: 写出 cookies.txt（来自 Secret X_COOKIES_B64）
+        env:
+          COOKIES_B64: ${{ secrets.X_COOKIES_B64 }}
+        run: |
+          if [ -z "$COOKIES_B64" ]; then
+            echo "::error::没有配置 Secret X_COOKIES_B64，见 README 第 3 步"
+            exit 1
+          fi
+          printf '%s' "$COOKIES_B64" | base64 -d > cookies.txt
+          echo "cookies.txt 行数: $(wc -l < cookies.txt)"
+
+      - name: 挑选本次要下的链接
+        env:
+          COUNT: ${{ inputs.count }}
+        run: python scripts/pick_links.py --count "${COUNT:-15}" --out run_links.txt
+
+      - name: 开始下载
+        env:
+          MAX_GB: ${{ inputs.max_gb }}
+        run: |
+          python scripts/run_download.py \
+            --list run_links.txt \
+            --archive archive.txt \
+            --out downloads \
+            --cookies cookies.txt \
+            --budget-minutes 310 \
+            --max-gb "${MAX_GB:-1}"
+
+      - name: 把下载进度写回仓库（提交 archive.txt）
+        if: always()
+        continue-on-error: true
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash || true
+          git add archive.txt
+          if git diff --cached --quiet; then
+            echo "archive.txt 没变化"
+          else
+            git commit -m "更新下载进度 $(date -u '+%Y-%m-%d %H:%M UTC')"
+            git push
+          fi
+
+      - name: 上传成品（在本次运行页面底部 Artifacts 下载）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x-videos-${{ github.run_number }}
+          path: downloads/
+          compression-level: 0
+          retention-days: 2
+          if-no-files-found: warn
