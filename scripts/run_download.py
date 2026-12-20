@@ -4,9 +4,30 @@
 # - 有时间和体积预算：到点 / 到量就停，剩下的留给下一次
 import argparse
 import os
+import re
 import subprocess
 import sys
 import time
+
+STATUS_RE = re.compile(r"/status(?:es)?/(\d+)")
+
+
+def archive_has(archive_path, sid):
+    try:
+        with open(archive_path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and p[1].strip() == sid:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def archive_add(archive_path, sid):
+    """yt-dlp 记进 archive 的 id 有时不等于链接里的 status id（引推/转推的视频），把链接自己的 id 也补记上，防止下次重复挑到同一条。"""
+    with open(archive_path, "a", encoding="utf-8", newline="\n") as f:
+        f.write("twitter %s\n" % sid)
 
 
 def human_size(n):
@@ -121,6 +142,9 @@ def main():
 
         if rc == 0:
             ok.append(url)
+            m = STATUS_RE.search(url)
+            if m and not archive_has(args.archive, m.group(1)):
+                archive_add(args.archive, m.group(1))
             print("OK (%ds, +%s)" % (secs, human_size(grow)))
         else:
             failed.append((url, rc))
