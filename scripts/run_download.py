@@ -7,9 +7,74 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 
 STATUS_RE = re.compile(r"/status(?:es)?/(\d+)")
+
+
+def bump_retry(path, sid, reason):
+    """把失败次数记到 retry_later.txt；同一链接失败 >= 2 次后 pick_links 会先暂缓它，避免每轮都占名额。"""
+    rows = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    p = line.rstrip("\n").split("\t")
+                    if p and p[0].strip():
+                        cnt = int(p[1]) if len(p) > 1 and p[1].strip().isdigit() else 0
+                        rows[p[0].strip()] = [cnt, p[2] if len(p) > 2 else ""]
+        except OSError:
+            pass
+    cur = rows.get(sid, [0, ""])
+    cur[0] += 1
+    cur[1] = reason
+    rows[sid] = cur
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        for k in sorted(rows, key=lambda x: -rows[x][0]):
+            f.write("%s\t%d\t%s\n" % (k, rows[k][0], rows[k][1]))
+
+
+def classify_fail(text):
+    t = (text or "").lower()
+    if "unsupported url" in t:
+        return "unsupported"
+    if "no video could be found" in t or "no video" in t:
+        return "novideo"
+    if "file name too long" in t or "errno 36" in t:
+        return "toolong"
+    if "timed out" in t or "timeout" in t or "http error 5" in t or "connection" in t or "eof" in t:
+        return "network"
+    return "unknown"
+
+
+def run_ytdlp(cmd, timeout_s):
+    """跑 yt-dlp，边跑边把 stderr 打回日志，返回 (rc, stderr 末尾文本)。"""
+    p = subprocess.Popen(cmd, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1)
+    tail = []
+
+    def reader():
+        try:
+            for line in p.stderr:
+                tail.append(line.rstrip("\n"))
+                try:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    th = threading.Thread(target=reader, daemon=True)
+    th.start()
+    try:
+        rc = p.wait(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        rc = -9
+    th.join(3)
+    return rc, "\n".join(tail[-80:])
 
 
 def archive_has(archive_path, sid):
@@ -65,6 +130,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--list", default="run_links.txt")
     ap.add_argument("--archive", default="archive.txt")
+    ap.add_argument("--retry", default="retry_later.txt")
     ap.add_argument("--out", default="downloads")
     ap.add_argument("--cookies", default="cookies.txt")
     ap.add_argument("--budget-minutes", type=float, default=300.0)
@@ -104,7 +170,7 @@ def main():
         "--fragment-retries", "5",
         "--socket-timeout", "30",
         "--windows-filenames",
-        "--trim-filenames", "150",
+        "--trim-filenames", "50",
         "--sleep-requests", "1",
         "--download-archive", args.archive,
         "--merge-output-format", "mp4",
@@ -128,14 +194,8 @@ def main():
         before = dir_size(args.out)
         print("\n===== [%d/%d] %s =====" % (i, len(links), url), flush=True)
         cmd = base + [url]
-        p = None
-        try:
-            p = subprocess.Popen(cmd)
-            rc = p.wait(timeout=args.per_link_minutes * 60)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            rc = -9
+        rc, err_text = run_ytdlp(cmd, args.per_link_minutes * 60)
+        if rc == -9:
             print("单条超时 %d 分钟，已终止" % args.per_link_minutes)
         secs = int(time.time() - t0)
         grow = dir_size(args.out) - before
@@ -147,8 +207,20 @@ def main():
                 archive_add(args.archive, m.group(1))
             print("OK (%ds, +%s)" % (secs, human_size(grow)))
         else:
-            failed.append((url, rc))
-            print("FAIL rc=%s (%ds)" % (rc, secs))
+            kind = classify_fail(err_text)
+            m = STATUS_RE.search(url)
+            sid = m.group(1) if m else None
+            note = ""
+            if kind == "unsupported" and sid:
+                # 链接跳到了站外/根本不是推文，永远不会成功：直接记进 archive 跳过
+                if not archive_has(args.archive, sid):
+                    archive_add(args.archive, sid)
+                note = " → 已标记跳过（不是可下载的推文）"
+            elif sid:
+                bump_retry(args.retry, sid, kind)
+                note = " → kind=%s，已记入 retry_later.txt" % kind
+            failed.append((url, rc, kind))
+            print("FAIL rc=%s (%ds) kind=%s%s" % (rc, secs, kind, note))
         time.sleep(args.sleep)
 
     used = time.time() - start
@@ -166,10 +238,10 @@ def main():
         "",
     ]
     if failed:
-        summary.append("**失败链接（下次运行会自动再试）：**")
+        summary.append("**失败链接（多次失败的会暂缓，见 retry_later.txt）：**")
         summary.append("")
-        for url, rc in failed[:30]:
-            summary.append("- `%s`  (rc=%s)" % (url, rc))
+        for url, rc, kind in failed[:30]:
+            summary.append("- `%s`  (rc=%s, %s)" % (url, rc, kind))
         if len(failed) > 30:
             summary.append("- … 还有 %d 条" % (len(failed) - 30))
         summary.append("")

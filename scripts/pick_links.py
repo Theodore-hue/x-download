@@ -19,18 +19,34 @@ def read_archive_ids(path):
     return ids
 
 
+def read_retry_counts(path):
+    """retry_later.txt 每行: <sid>\t<失败次数>\t<原因>，失败次数 >= max_fail 的链接本次先跳过（暂缓）"""
+    d = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                p = line.split("\t")
+                if len(p) >= 2 and p[1].strip().isdigit():
+                    d[p[0].strip()] = int(p[1].strip())
+    return d
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--links", default="links.txt")
     ap.add_argument("--archive", default="archive.txt")
+    ap.add_argument("--retry", default="retry_later.txt")
+    ap.add_argument("--max-fail", type=int, default=2)
     ap.add_argument("--count", type=int, default=15)
     ap.add_argument("--out", default="run_links.txt")
     args = ap.parse_args()
 
     done = read_archive_ids(args.archive)
+    retry = read_retry_counts(args.retry)
     picked = []
     seen = set()
     pending = 0
+    quarantined = 0
 
     with open(args.links, encoding="utf-8", errors="ignore") as f:
         for raw in f:
@@ -43,6 +59,9 @@ def main():
                 if sid in seen or sid in done:
                     continue
                 seen.add(sid)
+                if retry.get(sid, 0) >= args.max_fail:
+                    quarantined += 1
+                    continue
             pending += 1
             picked.append(line)
 
@@ -51,6 +70,8 @@ def main():
         f.write("\n".join(picked) + ("\n" if picked else ""))
 
     msg = "待下载 %d 条（已去重、已排除已归档），本次挑选 %d 条" % (pending, len(picked))
+    if quarantined:
+        msg += "；另有 %d 条多次失败已暂缓（见 retry_later.txt）" % quarantined
     print(msg)
 
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
