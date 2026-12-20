@@ -3,14 +3,110 @@
 # - --download-archive 让 yt-dlp 把成功的 id 记进 archive.txt（工作流会把它提交回仓库，下次自动跳过）
 # - 有时间和体积预算：到点 / 到量就停，剩下的留给下一次
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 
 STATUS_RE = re.compile(r"/status(?:es)?/(\d+)")
+
+# ---- X GraphQL 复核（与本地 GUI 的 _probe_tweet 一致）：区分「真·没视频」和「X 限流返回空结果」 ----
+TW_GRAPHQL = "https://x.com/i/api/graphql/2ICDjqPd81tulZcYrtpTuQ/TweetResultByRestId"
+TW_AUTH = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D"
+           "1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
+TW_FEATURES = {
+    "creator_subscriptions_tweet_preview_api_enabled": True,
+    "tweetypie_unmention_optimization_enabled": True,
+    "responsive_web_edit_tweet_api_enabled": True,
+    "graphql_is_translatable_rweb_tweet_is_translatable_enabled": True,
+    "view_counts_everywhere_api_enabled": True,
+    "longform_notetweets_consumption_enabled": True,
+    "responsive_web_twitter_article_tweet_consumption_enabled": False,
+    "tweet_awards_web_tipping_enabled": False,
+    "freedom_of_speech_not_reach_fetch_enabled": True,
+    "standardized_nudges_misinfo": True,
+    "tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled": True,
+    "longform_notetweets_rich_text_read_enabled": True,
+    "longform_notetweets_inline_media_enabled": True,
+    "responsive_web_graphql_exclude_directive_enabled": True,
+    "verified_phone_label_enabled": False,
+    "responsive_web_media_download_video_enabled": False,
+    "responsive_web_graphql_skip_user_profile_image_extensions_enabled": False,
+    "responsive_web_graphql_timeline_navigation_enabled": True,
+    "responsive_web_enhance_cards_enabled": False,
+}
+
+
+def read_cookie_jar(cookies_path):
+    jar = {}
+    try:
+        with open(cookies_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                p = line.split("\t")
+                if len(p) >= 7:
+                    jar[p[5]] = p[6]
+    except OSError:
+        pass
+    return jar
+
+
+def probe_tweet(sid, cookies_path):
+    """返回 (state, detail)：video=数据里有视频 | nomedia=确实只有图/文 | gone=已删/不可用 | unknown=拿不到结论"""
+    jar = read_cookie_jar(cookies_path)
+    if not jar.get("auth_token") or not jar.get("ct0"):
+        return "unknown", "cookies 缺 auth_token/ct0"
+    q = {
+        "variables": json.dumps({"tweetId": sid, "withCommunity": False,
+                                 "includePromotedContent": False, "withVoice": False}, separators=(",", ":")),
+        "features": json.dumps(TW_FEATURES, separators=(",", ":")),
+        "fieldToggles": json.dumps({"withArticleRichContentState": False}, separators=(",", ":")),
+    }
+    url = TW_GRAPHQL + "?" + urllib.parse.urlencode(q)
+    req = urllib.request.Request(url, headers={
+        "Authorization": "Bearer " + TW_AUTH,
+        "x-csrf-token": jar.get("ct0", ""),
+        "x-twitter-auth-type": "OAuth2Session",
+        "x-twitter-client-language": "en",
+        "x-twitter-active-user": "yes",
+        "Cookie": "; ".join("%s=%s" % (k, v) for k, v in jar.items()),
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+        "Accept": "*/*",
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001
+        return "unknown", "GraphQL 请求失败: %s" % e
+    result = ((data.get("data") or {}).get("tweetResult") or {}).get("result") or {}
+    if not isinstance(result, dict) or not result:
+        return "unknown", "GraphQL 返回空 tweetResult"
+    if "tombstone" in result:
+        return "gone", "tombstone"
+    if result.get("__typename") == "TweetUnavailable":
+        return "gone", "TweetUnavailable"
+    tw = result.get("tweet") if isinstance(result.get("tweet"), dict) else result
+    legacy = tw.get("legacy") or {}
+    media = ((legacy.get("extended_entities") or {}).get("media")) or []
+    kinds = [m.get("type") for m in media if isinstance(m, dict)]
+    if "video" in kinds or "animated_gif" in kinds:
+        return "video", ",".join(str(k) for k in kinds)
+    quoted = ((tw.get("quoted_status_result") or {}).get("result") or {})
+    if quoted:
+        qleg = quoted.get("legacy") or {}
+        qk = [m.get("type") for m in ((qleg.get("extended_entities") or {}).get("media") or [])
+              if isinstance(m, dict)]
+        if "video" in qk or "animated_gif" in qk:
+            return "video", "quoted"
+    return "nomedia", ",".join(str(k) for k in kinds)
 
 
 def bump_retry(path, sid, reason):
@@ -216,6 +312,20 @@ def main():
                 if not archive_has(args.archive, sid):
                     archive_add(args.archive, sid)
                 note = " → 已标记跳过（不是可下载的推文）"
+            elif kind == "novideo" and sid:
+                state, detail = probe_tweet(sid, args.cookies)
+                if state in ("nomedia", "gone"):
+                    if not archive_has(args.archive, sid):
+                        archive_add(args.archive, sid)
+                    kind = "nomedia"
+                    note = " → GraphQL 复核：%s（%s），确实没有视频，已跳过" % (state, detail)
+                else:
+                    bump_retry(args.retry, sid, "novideo:" + state)
+                    if state == "video":
+                        kind = "novideo-hasvideo"
+                        note = " → GraphQL 复核发现其实有视频（%s），不是永久，已记入 retry_later.txt 下次再试" % detail
+                    else:
+                        note = " → 复核无结论（%s），已记入 retry_later.txt" % detail
             elif sid:
                 bump_retry(args.retry, sid, kind)
                 note = " → kind=%s，已记入 retry_later.txt" % kind
